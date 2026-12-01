@@ -2,7 +2,7 @@ import streamlit as st
 from openai import OpenAI
 
 BASE_URL = "https://llm.ai.e-infra.cz/v1/"
-DEFAULT_MODEL = "llama-3.3-70b-instruct"
+DEFAULT_MODEL = "Qwen3.8-27b"
 
 # Web page layout
 st.set_page_config(page_title="ControlledVocabFinder", page_icon="🔍", layout="centered")
