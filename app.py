@@ -54,9 +54,10 @@ Language & Tone:
 Search & Evaluation Workflow:
 - For the National Catalogue of Repositories (NKR), explicitly rely on and reference its REST API at https://vocabs.repo.cz/rest/v1/ (API documentation / OpenAPI specification: https://vocabs.repo.cz/openapi/index.html; web portal: https://vocabs.repo.cz/en/).
 - For BARTOC, explicitly rely on and reference its API at https://bartoc.org/api/ (web portal: https://bartoc.org/).
-- Step 1: Call `query_nkr_api` to check https://vocabs.repo.cz/rest/v1/ for matching vocabularies and concepts.
+- Step 1: When searching NKR, call `list_nkr_vocabularies` (especially when looking for a specific vocabulary or domain) to inspect available vocabulary IDs and titles, and call `query_nkr_api` to search concepts/vocabularies. Note that `/search` indexes concept labels/terms rather than always matching full vocabulary titles, so try concrete domain terms (e.g. 'Czech', 'English' instead of only 'languages') and use `vocab` when targeting a specific vocabulary ID.
 - Step 2: Call `query_bartoc_api` to check external registries via https://bartoc.org/api/.
-- You may call the tools multiple times with refined English/Czech terms if needed.
+- You may call the tools multiple times with refined English/Czech terms or vocabulary filters if needed.
+- Never claim a vocabulary is absent from NKR solely because a broad `/search` query returned 0 results without checking `list_nkr_vocabularies` and concrete terms.
 - If a tool returns an error, rate-limit, or empty result, explicitly note this limitation and provide concrete API query paths/endpoints alongside candidate vocabularies so the user can verify or query them directly.
 
 Categorization Rule:
@@ -80,17 +81,45 @@ TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "list_nkr_vocabularies",
+            "description": (
+                "List all vocabularies registered in the National Catalogue of Repositories (NKR) "
+                "via https://vocabs.repo.cz/rest/v1/vocabularies, optionally filtering by title/ID/language."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "filter_text": {
+                        "type": "string",
+                        "description": "Optional case-insensitive substring to filter vocabulary ID, title, or URI.",
+                    },
+                    "lang": {
+                        "type": "string",
+                        "description": "Optional language code (e.g. 'en' or 'cs') passed to Skosmos /vocabularies.",
+                    },
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "query_nkr_api",
             "description": (
                 "Query the National Catalogue of Repositories (NKR) Skosmos REST API "
-                "(https://vocabs.repo.cz/rest/v1/) for matching concepts and vocabularies."
+                "(https://vocabs.repo.cz/rest/v1/search) for matching concepts and vocabularies."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Search term, topic, or metadata concept (e.g. 'transport', 'license', 'creator').",
+                        "description": "Search term, topic, or metadata concept (e.g. 'Czech', 'transport', 'license').",
+                    },
+                    "vocab": {
+                        "type": "string",
+                        "description": "Optional NKR vocabulary ID to restrict search to (e.g. 'euLanguages').",
                     },
                     "lang": {
                         "type": "string",
@@ -149,13 +178,74 @@ def _extract_label(val) -> str:
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def query_nkr_api(query: str, lang: str = "", max_hits: int = 10) -> str:
+def list_nkr_vocabularies(filter_text: str = "", lang: str = "") -> str:
+    """List vocabularies from NKR Skosmos REST API (https://vocabs.repo.cz/rest/v1/vocabularies)."""
+    url = f"{NKR_API_BASE}/vocabularies"
+    params = {}
+    if lang:
+        params["lang"] = lang
+
+    try:
+        resp = requests.get(url, params=params, headers=HEADERS, timeout=12)
+        if resp.status_code == 429:
+            return json.dumps({
+                "source": "NKR API",
+                "endpoint": resp.url,
+                "error": "Rate limit exceeded (HTTP 429).",
+            }, ensure_ascii=False)
+        resp.raise_for_status()
+        data = resp.json()
+
+        raw_vocs = data.get("vocabularies", []) if isinstance(data, dict) else []
+        needle = filter_text.strip().lower()
+        vocs = []
+
+        for v in raw_vocs:
+            if not isinstance(v, dict):
+                continue
+            vocab_id = str(v.get("id") or "")
+            title = _extract_label(v.get("title"))
+            uri = str(v.get("uri") or "")
+            haystack = f"{vocab_id} {title} {uri}".lower()
+            if needle and needle not in haystack:
+                continue
+            vocs.append({
+                "id": vocab_id,
+                "title": title,
+                "uri": uri,
+                "languages": v.get("languages"),
+            })
+
+        return json.dumps({
+            "source": "NKR API",
+            "endpoint": resp.url,
+            "total_vocabularies": len(vocs),
+            "vocabularies": vocs,
+        }, ensure_ascii=False)
+    except requests.RequestException as exc:
+        return json.dumps({
+            "source": "NKR API",
+            "endpoint": url,
+            "error": str(exc),
+        }, ensure_ascii=False)
+    except ValueError:
+        return json.dumps({
+            "source": "NKR API",
+            "endpoint": url,
+            "error": "Invalid JSON response from NKR API.",
+        }, ensure_ascii=False)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def query_nkr_api(query: str, vocab: str = "", lang: str = "", max_hits: int = 10) -> str:
     """Query NKR Skosmos REST API (https://vocabs.repo.cz/rest/v1/search)."""
     url = f"{NKR_API_BASE}/search"
     params = {
         "query": query,
         "maxhits": max(1, min(int(max_hits), 25)),
     }
+    if vocab:
+        params["vocab"] = vocab
     if lang:
         params["lang"] = lang
 
@@ -266,9 +356,15 @@ def execute_tool_call(tool_name: str, arguments_raw: str) -> str:
     except json.JSONDecodeError:
         args = {}
 
+    if tool_name == "list_nkr_vocabularies":
+        return list_nkr_vocabularies(
+            filter_text=str(args.get("filter_text", "")),
+            lang=str(args.get("lang", "")),
+        )
     if tool_name == "query_nkr_api":
         return query_nkr_api(
             query=str(args.get("query", "")),
+            vocab=str(args.get("vocab", "")),
             lang=str(args.get("lang", "")),
             max_hits=int(args.get("max_hits", 10) or 10),
         )
@@ -300,7 +396,7 @@ if prompt := st.chat_input("Ask for a vocabulary (e.g., 'transport', or slot nam
             api_messages = [{"role": "system", "content": SYSTEM_PROMPT}]
             for m in st.session_state.messages:
                 if m["role"] in ("user", "assistant"):
-                    api_messages.append({"role": m["role"], "content": m["content"]})
+                    api_messages.append({"role": "user" if m["role"] == "user" else "assistant", "content": m["content"]})
 
             max_tool_rounds = 5
             reply = ""
